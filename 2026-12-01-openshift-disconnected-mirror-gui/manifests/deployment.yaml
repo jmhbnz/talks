@@ -1,0 +1,48 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mirror-gui
+  namespace: disco
+  labels:
+    app: mirror-gui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mirror-gui
+  template:
+    metadata:
+      labels:
+        app: mirror-gui
+    spec:
+      serviceAccountName: mirror-gui-sa
+      securityContext:
+        runAsNonRoot: false
+        runAsUser: 0
+      containers:
+        - name: mirror-gui
+          image: registry.redhat.io/mirror-gui/mirror-gui-rhel9:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3001
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: true
+            runAsUser: 0
+          volumeMounts:
+            - name: mirror-gui-data
+              mountPath: /app/data
+      volumes:
+        - name: mirror-gui-data
+          persistentVolumeClaim:
+            claimName: mirror-gui-data
