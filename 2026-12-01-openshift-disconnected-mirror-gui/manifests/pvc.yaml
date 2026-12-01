@@ -1,0 +1,15 @@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mirror-gui-data
+  namespace: disco
+  labels:
+    app: mirror-gui
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 200Gi
+  storageClassName: ocs-external-storagecluster-ceph-rbd

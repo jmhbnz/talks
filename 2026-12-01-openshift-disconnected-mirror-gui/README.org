@@ -1,0 +1,120 @@
+#+TITLE: OpenShift disconnected mirror console
+#+DATE: <2026-12-01 Tue>
+#+AUTHOR: James Blair
+
+
+This document captures the steps required to run the OpenShift Disconnected Mirror console with Podman. The console is a web front end for ~oc-mirror~ v2: it syncs operator catalog metadata, builds ~ImageSetConfiguration~ resources, runs mirror operations, streams the ~oc-mirror~ logs to the browser and stores the resulting archives on a persistent volume.
+
+The container bundles ~oc-mirror~ and all of its runtime dependencies, so the only host requirements are Podman, a Red Hat pull secret and enough disk space. The application source is available at [[https://github.com/openshift/mirror-gui][github.com/openshift/mirror-gui]] and the container image is published as ~registry.redhat.io/mirror-gui/mirror-gui-rhel9~.
+
+
+* Pre-requisites
+
+- [ ] Podman installed, these instructions have been tested with Podman ~6.2.0~.
+  
+- [ ] Authenticated to ~registry.redhat.io~ so that Podman can pull the image. If you have not logged in before, this will prompt for your Red Hat Customer Portal credentials:
+
+#+NAME: Login to registry
+#+begin_src bash
+podman login registry.redhat.io
+#+end_src
+
+- [ ] A Red Hat pull secret with ~registry.redhat.io~ entitlements, downloaded from [[https://console.redhat.com/openshift/install/pull-secret][console.redhat.com]]. The console uses this to mirror release images and operator catalogs.
+  
+- [ ] At least ~200Gi~ of free space for the data volume. The mirror cache and archive both live on the same volume and a single OpenShift release payload is large.
+
+- [ ] Outbound network access to ~registry.redhat.io~, ~quay.io~ and the operator catalog registries while the mirror is being built.
+
+
+* Pull the image
+
+#+NAME: Pull mirror console image
+#+begin_src bash
+podman pull registry.redhat.io/mirror-gui/mirror-gui-rhel9:latest
+#+end_src
+
+We can confirm the image is available locally:
+
+#+NAME: Check mirror console image
+#+begin_src bash
+podman images registry.redhat.io/mirror-gui/mirror-gui-rhel9
+#+end_src
+
+#+RESULTS: Check mirror console image
+#+begin_example
+REPOSITORY                                          TAG         IMAGE ID      CREATED       SIZE
+registry.redhat.io/mirror-gui/mirror-gui-rhel9      latest      6e8847ad0608  5 weeks ago   891 MB
+#+end_example
+
+
+* Create the data volume
+
+The console keeps its configuration files, cache, operation history and mirrored archives under ~/app/data~. We'll back that path with a named Podman volume so the data survives container recreation:
+
+#+NAME: Create data volume
+#+begin_src bash
+podman volume create mirror-gui-data
+#+end_src
+
+#+RESULTS: Create data volume
+#+begin_example
+mirror-gui-data
+#+end_example
+
+With rootless Podman the volume lives under the user's home directory. We can confirm the path and available space before starting a mirror:
+
+#+NAME: Inspect data volume
+#+begin_src bash
+podman volume inspect mirror-gui-data --format '{{.Mountpoint}}'
+#+end_src
+
+#+RESULTS: Inspect data volume
+#+begin_example
+/home/jablair/.local/share/containers/storage/volumes/mirror-gui-data/_data
+#+end_example
+
+
+* Run the console
+
+With the image and volume in place we can start the container. We bind the console to localhost only because it does not include authentication, and set ~OC_MIRROR_AUTHFILE~ so the uploaded pull secret is stored on the persistent volume rather than in the container:
+
+#+NAME: Run mirror console
+#+begin_src bash
+podman run --detach \
+    --name mirror-gui \
+    --publish 127.0.0.1:3001:3001 \
+    --volume mirror-gui-data:/app/data \
+    --env OC_MIRROR_AUTHFILE=/app/data/pull-secret.json \
+    registry.redhat.io/mirror-gui/mirror-gui-rhel9:latest
+#+end_src
+
+The image entrypoint prepares the ~/app/data~ directory, fixes its permissions and then drops from ~root~ to the ~default~ user (UID ~1001~) before starting the application. This works with a Podman named volume without any additional host setup.
+
+
+* Verify the container
+
+The startup logs show the paths the console will use and whether a pull secret has been detected yet:
+
+#+NAME: Check mirror console logs
+#+begin_src bash
+podman logs mirror-gui
+#+end_src
+
+#+RESULTS: Check mirror console logs
+#+begin_example
+[ENTRYPOINT] Permissions OK
+No pull secret detected
+Mirror-GUI server running on port 3001
+Storage directory: ./data
+Configs directory: data/configs
+Operations directory: data/operations
+Logs directory: data/logs
+Cache directory: /app/data/cache
+App root directory: /app
+Mirror base directory: /app/data/mirrors
+Authfile path: /app/data/pull-secret.json
+Health check: http://localhost:3001/api/health
+API endpoints available at: http://localhost:3001/api/*
+#+end_example
+
+[[./images/screenshot.png]]
