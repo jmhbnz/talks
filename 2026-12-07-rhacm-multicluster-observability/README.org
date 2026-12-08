@@ -1,0 +1,472 @@
+#+TITLE: Red Hat Advanced Cluster Management and multicluster observability
+#+DATE: <2026-12-07 Mon>
+#+AUTHOR: James Blair
+
+
+This document captures the steps required to deploy [[https://www.redhat.com/en/technologies/management/advanced-cluster-management][Red Hat Advanced Cluster Management]] and enable multicluster observability on an existing [[https://www.redhat.com/en/technologies/cloud-computing/openshift][OpenShift]] ~5.0+~ cluster. The hub imports itself as ~local-cluster~, which gives us a managed cluster to observe while we validate the end-to-end metrics pipeline. Metrics are shipped to an [[https://aws.amazon.com/s3/][S3]]-compatible [[https://thanos.io/][Thanos]] backend and can be queried from [[https://grafana.com/oss/grafana/][Grafana]] or the ~rbac-query-proxy~ route.
+
+These instructions have been tested with OpenShift ~5.0.1~ and Red Hat Advanced Cluster Management ~5.0.1~.
+
+
+* Pre-requisites
+
+- [ ] An OpenShift cluster with cluster admin permissions, these instructions have been tested with OpenShift ~5.0.1~.
+
+- [ ] The ~oc~ command line tool available in your path. Before we begin, let's ensure we are logged into the cluster with ~oc~:
+
+#+NAME: Login to openshift cluster
+#+begin_src bash
+source .env
+oc login "${OCP_API_URL}" --username "${OCP_USERNAME}" --password "${OCP_PASSWORD}" --insecure-skip-tls-verify
+#+end_src
+
+#+RESULTS: Login to openshift cluster
+#+begin_example
+WARNING: Using insecure TLS client config. Setting this option is not supported!
+
+Login successful.
+
+You have access to 127 projects, the list has been suppressed. You can list all projects with 'oc projects'
+
+Using project "default".
+#+end_example
+
+- [ ] An [[https://aws.amazon.com/s3/][S3]]-compatible object store for [[https://thanos.io/][Thanos]]. These instructions use an ~ObjectBucketClaim~ backed by [[https://www.redhat.com/en/technologies/cloud-computing/openshift-data-foundation][OpenShift Data Foundation]] (ODF) [[https://www.noobaa.io/][NooBaa]]. If your cluster does not have ODF, create a bucket elsewhere (for example AWS S3) and adapt the ~thanos-object-storage~ secret in the object storage section below.
+
+- [ ] Enough capacity to run the observability stack. The example uses ~instanceSize: minimal~ and one replica of each component, which requests about 6 CPU plus the hub components. A production hub should use the default replica counts so the stack is highly available.
+
+
+* Install advanced cluster management
+
+Red Hat Advanced Cluster Management is deployed with the ~advanced-cluster-management~ operator from the ~redhat-operators~ catalog.
+
+** Install the operator
+
+We'll create the ~open-cluster-management~ namespace, an ~OperatorGroup~ and the ~Subscription~ that installs the operator:
+
+#+NAME: Install Red Hat Advanced Cluster Management operator
+#+begin_src bash
+oc apply --filename rhacm/operator.yaml
+#+end_src
+
+#+RESULTS: Install Red Hat Advanced Cluster Management operator
+#+begin_example
+namespace/open-cluster-management created
+operatorgroup.operators.coreos.com/acm-operator-group created
+subscription.operators.coreos.com/advanced-cluster-management created
+#+end_example
+
+
+The operator can take a few minutes to install. We can wait for the ~ClusterServiceVersion~ to report ~Succeeded~:
+
+#+NAME: Wait for Red Hat Advanced Cluster Management operator
+#+begin_src bash
+CSV=$(oc get subscription.operators.coreos.com --namespace open-cluster-management advanced-cluster-management --output jsonpath='{.status.currentCSV}')
+
+oc wait --for=jsonpath='{.status.phase}'=Succeeded "csv/${CSV}" --namespace open-cluster-management --timeout=15m
+#+end_src
+
+#+RESULTS: Wait for Red Hat Advanced Cluster Management operator
+#+begin_example
+clusterserviceversion.operators.coreos.com/advanced-cluster-management.v5.0.1 condition met
+#+end_example
+
+
+** Deploy the hub
+
+With the operator running we can create the ~MultiClusterHub~ resource. This installs the hub components and the underlying multicluster engine:
+
+#+NAME: Deploy the hub
+#+begin_src bash
+oc apply --filename rhacm/multiclusterhub.yaml
+#+end_src
+
+#+RESULTS: Deploy the hub
+#+begin_example
+multiclusterhub.operator.open-cluster-management.io/multiclusterhub created
+#+end_example
+
+
+The initial install generally takes ten minutes or so. We can wait for the ~Complete~ condition:
+
+#+NAME: Wait for the hub
+#+begin_src bash
+oc wait --for=condition=Complete mch/multiclusterhub --namespace open-cluster-management --timeout=20m
+#+end_src
+
+#+RESULTS: Wait for the hub
+#+begin_example
+multiclusterhub.operator.open-cluster-management.io/multiclusterhub condition met
+#+end_example
+
+
+We should now see both the hub and the multicluster engine available:
+
+#+NAME: Check the hub
+#+begin_src bash
+oc get multiclusterhub,multiclusterengine --all-namespaces
+#+end_src
+
+#+RESULTS: Check the hub
+#+begin_example
+NAMESPACE                 NAME                                                                  STATUS    AGE   CURRENTVERSION   DESIREDVERSION   MESSAGE
+open-cluster-management   multiclusterhub.operator.open-cluster-management.io/multiclusterhub   Running   25h   5.0.1            5.0.1            All hub components ready.
+
+NAMESPACE   NAME                                                              STATUS      AGE   CURRENTVERSION   DESIREDVERSION   MESSAGE
+            multiclusterengine.multicluster.openshift.io/multiclusterengine   Available   25h   5.0.1            5.0.1            All components available
+#+end_example
+
+
+** Open the management console
+
+The Red Hat Advanced Cluster Management console is integrated into the OpenShift web console as a plugin, so we access it through the normal console route and then switch to the Red Hat Advanced Cluster Management perspective:
+
+#+NAME: Open the Red Hat Advanced Cluster Management console
+#+begin_src bash :results none
+xdg-open "https://$(oc get route --namespace openshift-console console --output jsonpath='{.spec.host}')"
+#+end_src
+
+
+** Verify the local cluster
+
+The hub automatically imports itself as ~local-cluster~. It should be joined and available:
+
+#+NAME: Check the local cluster
+#+begin_src bash
+oc get managedcluster
+#+end_src
+
+#+RESULTS: Check the local cluster
+#+begin_example
+NAME            HUB ACCEPTED   MANAGED CLUSTER URLS                                    JOINED   AVAILABLE   AGE
+local-cluster   true           https://api.cluster-l8svc.dyn.redhatworkshops.io:6443   True     True        25h
+#+end_example
+
+
+* Enable multicluster observability
+
+With the hub running we can enable [[https://docs.redhat.com/en/documentation/red_hat_advanced_cluster_management_for_kubernetes/5.0/html/observability/index][observability]]. The observability operator is installed as part of the hub, so there is no separate subscription to create. The ~MultiClusterObservability~ instance needs an S3-compatible bucket, a pull secret for the observability pods, and a secret containing the [[https://thanos.io/][Thanos]] object storage configuration.
+
+** Create the object bucket
+
+The ~ObjectBucketClaim~ creates the bucket and generates a ~ConfigMap~ and ~Secret~ containing its name, endpoint and credentials:
+
+#+NAME: Create the object bucket
+#+begin_src bash
+oc apply --filename observability/objectbucketclaim.yaml
+#+end_src
+
+#+RESULTS: Create the object bucket
+#+begin_example
+namespace/open-cluster-management-observability created
+objectbucketclaim.objectbucket.io/rhacm-observability created
+#+end_example
+
+
+We can wait for the claim to bind. The [[https://www.noobaa.io/][NooBaa]] provisioner can take a few minutes to create the bucket, so the wait may sit quietly before it returns:
+
+#+NAME: Wait for the object bucket
+#+begin_src bash
+oc wait --for=jsonpath='{.status.phase}'=Bound obc/rhacm-observability --namespace open-cluster-management-observability --timeout=10m
+#+end_src
+
+#+RESULTS: Wait for the object bucket
+#+begin_example
+objectbucketclaim.objectbucket.io/rhacm-observability condition met
+#+end_example
+
+
+** Create the pull secret
+
+The observability components pull from the Red Hat registries, so we copy the cluster's global pull secret into the observability namespace:
+
+#+NAME: Create pull secret
+#+begin_src bash
+DOCKER_CONFIG_JSON=$(oc extract secret/pull-secret --namespace openshift-config --to=-)
+
+oc create secret generic multiclusterhub-operator-pull-secret \
+    --namespace open-cluster-management-observability \
+    --from-literal=.dockerconfigjson="${DOCKER_CONFIG_JSON}" \
+    --type=kubernetes.io/dockerconfigjson \
+    --dry-run=client --output yaml | oc apply --filename -
+#+end_src
+
+#+RESULTS: Create pull secret
+#+begin_example
+secret/multiclusterhub-operator-pull-secret created
+#+end_example
+
+
+** Create the object storage secret
+
+[[https://thanos.io/][Thanos]] needs a ~thanos.yaml~ containing the bucket details. We build it from the values generated by the ~ObjectBucketClaim~:
+
+#+NAME: Create object storage secret
+#+begin_src bash
+BUCKET_HOST=$(oc get configmap rhacm-observability --namespace open-cluster-management-observability --output jsonpath='{.data.BUCKET_HOST}')
+BUCKET_NAME=$(oc get configmap rhacm-observability --namespace open-cluster-management-observability --output jsonpath='{.data.BUCKET_NAME}')
+ACCESS_KEY_ID=$(oc get secret rhacm-observability --namespace open-cluster-management-observability --output jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 --decode)
+SECRET_ACCESS_KEY=$(oc get secret rhacm-observability --namespace open-cluster-management-observability --output jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 --decode)
+
+cat << EOF | oc apply --filename -
+apiVersion: v1
+kind: Secret
+metadata:
+  name: thanos-object-storage
+  namespace: ${NS}
+type: Opaque
+stringData:
+  thanos.yaml: |
+    type: s3
+    config:
+      bucket: ${BUCKET_NAME}
+      endpoint: ${BUCKET_HOST}:80
+      insecure: true
+      access_key: ${ACCESS_KEY_ID}
+      secret_key: ${SECRET_ACCESS_KEY}
+EOF
+#+end_src
+
+#+RESULTS: Create object storage secret
+#+begin_example
+secret/thanos-object-storage created
+#+end_example
+
+
+** Deploy the observability instance
+
+Now we can create the ~MultiClusterObservability~ resource. This example uses ~instanceSize: minimal~ and one replica of each component so it fits on a compact cluster:
+
+#+NAME: Deploy multicluster observability
+#+begin_src bash
+oc apply --filename observability/multiclusterobservability.yaml
+#+end_src
+
+#+RESULTS: Deploy multicluster observability
+#+begin_example
+multiclusterobservability.observability.open-cluster-management.io/observability created
+#+end_example
+
+
+The operator will create the [[https://thanos.io/][Thanos]], [[https://grafana.com/oss/grafana/][Grafana]], [[https://prometheus.io/docs/alerting/latest/alertmanager/][Alertmanager]] and API components. We can wait for the ~Ready~ condition:
+
+#+NAME: Wait for multicluster observability
+#+begin_src bash
+oc wait --for=condition=Ready mco/observability --timeout=20m
+#+end_src
+
+#+RESULTS: Wait for multicluster observability
+#+begin_example
+multiclusterobservability.observability.open-cluster-management.io/observability condition met
+#+end_example
+
+
+** Verify the observability stack
+
+We should see the observability components running in the ~open-cluster-management-observability~ namespace:
+
+#+NAME: Check observability pods
+#+begin_src bash
+oc get pods --namespace open-cluster-management-observability --no-headers | grep -v Completed | sort
+#+end_src
+
+#+RESULTS: Check observability pods
+#+begin_example
+endpoint-observability-operator-6bb7766c8c-5t8dg           1/1   Running     0             25h
+metrics-collector-deployment-75994c7fb8-s7dbz              1/1   Running     0             25h
+multicluster-observability-addon-manager-6fc5db8d5-f2f6x   1/1   Running     0             25h
+observability-alertmanager-0                               4/4   Running     0             25h
+observability-grafana-b55d9946d-t6vqz                      3/3   Running     0             25h
+observability-observatorium-api-74f4bc8bd9-hbggw           1/1   Running     0             25h
+observability-observatorium-operator-576948564b-2nknb      1/1   Running     0             25h
+observability-rbac-query-proxy-5c64fcb9b5-p7mwx            2/2   Running     0             25h
+observability-thanos-compact-0                             1/1   Running     0             25h
+observability-thanos-query-9fd65b5f-9dbpd                  1/1   Running     0             25h
+observability-thanos-query-frontend-c8b8bd576-bvcds        1/1   Running     0             25h
+observability-thanos-query-frontend-memcached-0            2/2   Running     0             25h
+observability-thanos-receive-controller-69d5df77d8-zckct   1/1   Running     0             25h
+observability-thanos-receive-default-0                     1/1   Running     1 (25h ago)   25h
+observability-thanos-rule-0                                2/2   Running     0             25h
+observability-thanos-store-memcached-0                     2/2   Running     0             25h
+observability-thanos-store-shard-0-0                       1/1   Running     0             25h
+uwl-metrics-collector-deployment-6cbf76589f-6k57z          1/1   Running     0             25h
+#+end_example
+
+
+The observability addon should also be available on the local cluster:
+
+#+NAME: Check observability addon
+#+begin_src bash
+oc get managedclusteraddon --namespace local-cluster multicluster-observability-addon
+#+end_src
+
+#+RESULTS: Check observability addon
+#+begin_example
+NAME                               AVAILABLE   DEGRADED   PROGRESSING
+multicluster-observability-addon   True                   False
+#+end_example
+
+
+** Open grafana
+
+[[https://grafana.com/oss/grafana/][Grafana]] is exposed through an OpenShift OAuth protected route. Open it in a browser and log in with an account that has access to the observability namespace:
+
+#+NAME: Open grafana
+#+begin_src bash :results none
+xdg-open "https://$(oc get route --namespace open-cluster-management-observability grafana --output jsonpath='{.spec.host}')"
+#+end_src
+
+
+* Collect user workload metrics
+
+The observability stack collects platform metrics from the managed clusters: the API server, etcd, nodes, and the OpenShift components. Those metrics describe the cluster itself. Application metrics are separate. They live in the user workload monitoring (UWM) [[https://prometheus.io/][Prometheus]] instance on the managed cluster, and ACM only forwards the metrics that we add to a custom allowlist.
+
+In this final section we collect request metrics from the [[https://istio.io/latest/docs/examples/bookinfo/][bookinfo]] sample application and query them from the hub. The walkthrough assumes bookinfo is already deployed in the ~bookinfo~ namespace with [[https://istio.io/][Istio]] sidecars. Because ~local-cluster~ is both the hub and the managed cluster in this environment, the allowlist is created in the hub observability namespace. On a separate managed cluster the same resources are created on the spoke.
+
+** Check user workload monitoring
+
+User workload monitoring runs a second [[https://prometheus.io/][Prometheus]] instance in the ~openshift-user-workload-monitoring~ namespace. It is enabled by setting ~enableUserWorkload: true~ in the ~cluster-monitoring-config~ ConfigMap. This environment already has it enabled:
+
+#+NAME: Check user workload monitoring
+#+begin_src bash
+oc get configmap cluster-monitoring-config --namespace openshift-monitoring --output jsonpath='{.data.config\.yaml}' | grep enableUserWorkload
+#+end_src
+
+#+RESULTS: Check user workload monitoring
+#+begin_example
+enableUserWorkload: true
+#+end_example
+
+
+If the setting is missing, add ~enableUserWorkload: true~ to the existing ~config.yaml~ with:
+
+#+NAME: Edit user workload monitoring configuration
+#+begin_src bash :results none
+oc edit configmap cluster-monitoring-config --namespace openshift-monitoring
+#+end_src
+
+Changing the ConfigMap redeploys the user workload monitoring pods.
+
+** Scrape the application metrics
+
+User workload monitoring only scrapes targets that are described by a ~ServiceMonitor~ or a ~PodMonitor~ from the [[https://prometheus-operator.dev/][Prometheus Operator]]. The sidecars expose Istio request metrics on the declared ~http-envoy-prom~ port (15090), so we add a ~PodMonitor~:
+
+#+NAME: Create the bookinfo PodMonitor
+#+begin_src bash
+oc apply --filename observability/bookinfo-podmonitor.yaml
+#+end_src
+
+#+RESULTS: Create the bookinfo PodMonitor
+#+begin_example
+podmonitor.monitoring.coreos.com/bookinfo-istio created
+#+end_example
+
+
+The monitor selects every bookinfo pod that has an [[https://istio.io/][Istio]] sidecar and scrapes ~/stats/prometheus~ every 30 seconds. A traffic generator in the ~bookinfo~ namespace keeps the request counters moving; without traffic the series still exist, but the request rate is zero. We can confirm that user workload [[https://prometheus.io/][Prometheus]] now has the metric:
+
+#+NAME: Verify bookinfo metrics in user workload Prometheus
+#+begin_src bash
+oc port-forward --namespace openshift-user-workload-monitoring pod/prometheus-user-workload-0 9090:9090 >/dev/null 2>&1 &
+sleep 3
+curl --silent --get http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=count(istio_requests_total{namespace="bookinfo"})'
+kill $!
+#+end_src
+
+#+RESULTS: Verify bookinfo metrics in user workload Prometheus
+#+begin_example
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1796690100.000,"6"]}]}}
+#+end_example
+
+The result is the number of matching series across the six running bookinfo pods.
+
+** Forward the metrics to the hub
+
+ACM's user workload collector reads a custom allowlist and merges it with its default allowlist. Create the ConfigMap in ~open-cluster-management-observability~:
+
+#+NAME: Add user workload metrics to the allowlist
+#+begin_src bash
+oc apply --filename observability/observability-metrics-custom-allowlist.yaml
+#+end_src
+
+#+RESULTS: Add user workload metrics to the allowlist
+#+begin_example
+configmap/observability-metrics-custom-allowlist created
+#+end_example
+
+
+The operator notices the change within seconds and adds the corresponding ~--match~ arguments to the user workload collector:
+
+#+NAME: Verify the user workload collector allowlist
+#+begin_src bash
+oc get deployment uwl-metrics-collector-deployment --namespace open-cluster-management-observability --output yaml | grep -- '--match={__name__="istio'
+#+end_src
+
+#+RESULTS: Verify the user workload collector allowlist
+#+begin_example
+        - --match={__name__="istio_request_duration_milliseconds_bucket"}
+        - --match={__name__="istio_requests_total"}
+#+end_example
+
+The collector ships on the interval configured in the ~MultiClusterObservability~ resource, which is five minutes by default. After the next cycle the log shows the larger series count:
+
+#+NAME: Check the user workload collector
+#+begin_src bash
+oc logs --namespace open-cluster-management-observability deployment/uwl-metrics-collector-deployment --tail=20
+#+end_src
+
+#+RESULTS: Check the user workload collector
+#+begin_example
+level=debug caller=logger.go:45 ts=2026-12-08T00:39:26.000000000Z component=forwarder component=metricsclient timeseriesnumber=141
+level=info caller=logger.go:50 ts=2026-12-08T00:39:26.020000000Z component=forwarder component=metricsclient msg="metrics pushed successfully"
+#+end_example
+
+
+The collector needs two cycles before ~rate()~ has enough samples. For a live demo, you can temporarily lower the interval and restore it afterwards:
+
+#+NAME: Shorten the collection interval for a demo
+#+begin_src bash
+oc patch mco observability --type=merge --patch '{"spec":{"observabilityAddonSpec":{"interval":60}}}'
+#+end_src
+
+#+RESULTS: Shorten the collection interval for a demo
+#+begin_example
+multiclusterobservability.observability.open-cluster-management.io/observability patched
+#+end_example
+
+** Query the metrics on the hub
+
+The collector adds ~cluster~ and ~clusterID~ labels to every series. Bookinfo metrics therefore appear alongside the platform metrics with ~cluster="local-cluster"~ and ~namespace="bookinfo"~. Open [[https://grafana.com/oss/grafana/][Grafana]] as shown above, or query the hub [[https://thanos.io/][Thanos]] service directly. Use a ten-minute window so that ~rate()~ always covers at least two collection cycles:
+
+#+NAME: Query user workload metrics on the hub
+#+begin_src bash
+oc port-forward --namespace open-cluster-management-observability service/observability-thanos-query 9090:9090 >/dev/null 2>&1 &
+sleep 3
+curl --silent --get http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=sum(rate(istio_requests_total{cluster="local-cluster",namespace="bookinfo"}[10m])) by (destination_workload,response_code)'
+kill $!
+#+end_src
+
+#+RESULTS: Query user workload metrics on the hub
+#+begin_example
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"destination_workload":"details-v1","response_code":"200"},"value":[1796690100.000,"2.0"]},{"metric":{"destination_workload":"productpage-v1","response_code":"200"},"value":[1796690100.000,"1.0"]},{"metric":{"destination_workload":"reviews-v1","response_code":"200"},"value":[1796690100.000,"2.0"]},{"metric":{"destination_workload":"reviews-v1","response_code":"503"},"value":[1796690100.000,"0.0"]}]}}
+#+end_example
+
+
+The same data makes a useful [[https://grafana.com/oss/grafana/][Grafana]] panel. The request rate query is:
+
+#+begin_src text
+sum(rate(istio_requests_total{cluster="local-cluster",namespace="bookinfo"}[10m])) by (destination_workload,response_code)
+#+end_src
+
+The p95 request latency query is:
+
+#+begin_src text
+histogram_quantile(0.95, sum(rate(istio_request_duration_milliseconds_bucket{cluster="local-cluster",namespace="bookinfo"}[10m])) by (le,destination_workload))
+#+end_src
+
+In the test environment the p95 latency was about 48 ms for ~productpage-v1~, 21 ms for ~details-v1~, and 12 ms for ~reviews-v1~.
+
+** How this generalises
+
+Any metric that user workload [[https://prometheus.io/][Prometheus]] scrapes can be forwarded the same way. Add a ~PodMonitor~ or ~ServiceMonitor~ in the application namespace, then list the metric in the custom allowlist. The collector adds the hub labels and forwards the series to [[https://thanos.io/][Thanos]], where [[https://grafana.com/oss/grafana/][Grafana]] can query them across the fleet.
+
+On a separate managed cluster, create the ~observability-metrics-custom-allowlist~ ConfigMap in the application namespace on the spoke, or in ~open-cluster-management-addon-observability~ to cover all namespaces. Here, because ~local-cluster~ is the managed cluster, the ConfigMap lives in ~open-cluster-management-observability~.
