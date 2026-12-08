@@ -1,4 +1,4 @@
-#+TITLE: Red Hat Advanced Cluster Management and multicluster observability
+#+TITLE: Advanced cluster management observability
 #+DATE: <2026-12-07 Mon>
 #+AUTHOR: James Blair
 
