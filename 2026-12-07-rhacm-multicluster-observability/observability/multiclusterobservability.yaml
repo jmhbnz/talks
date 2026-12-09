@@ -1,0 +1,37 @@
+---
+apiVersion: observability.open-cluster-management.io/v1beta2
+kind: MultiClusterObservability
+metadata:
+  name: observability
+spec:
+  instanceSize: minimal
+  observabilityAddonSpec: {}
+  advanced:
+    alertmanager:
+      replicas: 1
+    grafana:
+      replicas: 1
+    multiClusterObservabilityAddon:
+      replicas: 1
+    observatoriumAPI:
+      replicas: 1
+    query:
+      replicas: 1
+    queryFrontend:
+      replicas: 1
+    queryFrontendMemcached:
+      replicas: 1
+    rbacQueryProxy:
+      replicas: 1
+    receive:
+      replicas: 1
+    rule:
+      replicas: 1
+    store:
+      replicas: 1
+    storeMemcached:
+      replicas: 1
+  storageConfig:
+    metricObjectStorage:
+      name: thanos-object-storage
+      key: thanos.yaml

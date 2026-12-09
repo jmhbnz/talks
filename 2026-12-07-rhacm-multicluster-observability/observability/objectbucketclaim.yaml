@@ -1,0 +1,15 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: open-cluster-management-observability
+
+---
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: rhacm-observability
+  namespace: open-cluster-management-observability
+spec:
+  generateBucketName: rhacm-observability
+  storageClassName: openshift-storage.noobaa.io
